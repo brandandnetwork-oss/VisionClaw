@@ -2,6 +2,7 @@
 # Arranca el gateway y el agente de voz de VisionClaw en este Mac.
 # Uso: ./local/start.sh   (Ctrl+C para pararlo todo)
 set -euo pipefail
+trap 'echo "ERROR en la línea $LINENO. Copia lo de arriba y pásaselo a Claude." >&2' ERR
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LOCAL="$ROOT/local"
@@ -27,7 +28,7 @@ case "$ACCESS_CODE" in *[!A-Za-z0-9_-]*) die "ACCESS_CODE solo puede tener letra
 
 # Token interno entre agente y gateway: se genera una vez y se guarda.
 SERVICE_FILE="$LOCAL/.service-token"
-[ -f "$SERVICE_FILE" ] || LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 40 >"$SERVICE_FILE"
+[ -s "$SERVICE_FILE" ] || openssl rand -hex 20 >"$SERVICE_FILE"
 GATEWAY_SERVICE_TOKEN="$(cat "$SERVICE_FILE")"
 
 # --- 2. Herramientas -------------------------------------------------------
