@@ -13,12 +13,17 @@ die() { printf '\n\033[1;31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 
 # --- 1. Claves -------------------------------------------------------------
 [ -f "$ENV_FILE" ] || die "Falta $ENV_FILE. Cópialo desde visionclaw.env.example y rellénalo."
-set -a; . "$ENV_FILE"; set +a
+# Limpia saltos de línea de Windows, espacios y comillas que deja TextEdit.
+CLEAN_ENV="$(mktemp)"
+sed -e 's/\r$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*=[[:space:]]*/=/' -e 's/[[:space:]]*$//' \
+    -e 's/=["“”'"'"'‘’]\(.*\)["“”'"'"'‘’]$/=\1/' "$ENV_FILE" >"$CLEAN_ENV"
+set -a; . "$CLEAN_ENV"; set +a
+rm -f "$CLEAN_ENV"
 for v in GOOGLE_API_KEY LIVEKIT_URL LIVEKIT_API_KEY LIVEKIT_API_SECRET ANTHROPIC_API_KEY ACCESS_CODE; do
   val="${!v:-}"
   [ -n "$val" ] && [ "$val" != "wss://" ] || die "Falta $v en $ENV_FILE"
 done
-case "$ACCESS_CODE" in *[!A-Za-z0-9_-]*) die "ACCESS_CODE solo puede tener letras, números, - y _";; esac
+case "$ACCESS_CODE" in *[!A-Za-z0-9_-]*) die "ACCESS_CODE solo puede tener letras sin acentos ni ñ, números, - y _ (ahora mismo vale: [$ACCESS_CODE])";; esac
 
 # Token interno entre agente y gateway: se genera una vez y se guarda.
 SERVICE_FILE="$LOCAL/.service-token"
