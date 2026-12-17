@@ -303,12 +303,59 @@ def _get_search_client() -> genai.Client:
     return _search_client
 
 
+DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
+
+
+async def _quick_search_deepseek(ctx: RunContext[Userdata], query: str, t0: float) -> str:
+    """quick_search backed by DeepSeek's server-side web search (used when
+    DEEPSEEK_API_KEY is set; the Gemini path needs a paid Google plan)."""
+    body = {
+        "model": os.environ.get("DEEPSEEK_SEARCH_MODEL", "deepseek-flash"),
+        "thinking": {"type": "disabled"},
+        "tools": [{"type": "deepseek_web_search"}],
+        "messages": [
+            {
+                "role": "system",
+                "content": "Answer briefly (2-4 sentences), spoken-ready, in the user's language. "
+                "Search the web for anything current.",
+            },
+            {"role": "user", "content": query},
+        ],
+        "stream": False,
+    }
+    headers = {"Authorization": f"Bearer {os.environ['DEEPSEEK_API_KEY']}"}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as http:
+            async with http.post(DEEPSEEK_URL, json=body, headers=headers) as r:
+                data = await r.json(content_type=None)
+                if r.status != 200:
+                    raise RuntimeError(f"HTTP {r.status}: {str(data)[:300]}")
+        text = (data["choices"][0]["message"].get("content") or "").strip()
+    except Exception:
+        logger.exception("quick_search (deepseek) failed: user=%s query=%r", ctx.userdata.user_id, query[:120])
+        ctx.userdata.tracer.emit("agent_action", tool="quick_search", query=query, error=True)
+        return "The quick search failed. Offer to try again, or use execute for a deeper attempt."
+    logger.info(
+        "quick_search (deepseek): user=%s query=%r latency_s=%.2f len=%d",
+        ctx.userdata.user_id, query[:120], time.monotonic() - t0, len(text),
+    )
+    ctx.userdata.tracer.emit(
+        "agent_action", tool="quick_search", query=query, result=text[:500],
+        latency_s=round(time.monotonic() - t0, 2),
+    )
+    if text:
+        await _push_search_card(ctx, query, text)
+    return text or "The search returned nothing useful; try execute for a deeper attempt."
+
+
 @function_tool
 async def quick_search(ctx: RunContext[Userdata], query: str) -> str:
     """Fast grounded web lookup for facts that change: weather, sports scores, stock
     prices, news, opening hours, and quick factual questions. Returns a spoken-ready
     answer in about two seconds. For actions or multi-step research, use execute."""
     t0 = time.monotonic()
+    if os.environ.get("DEEPSEEK_API_KEY"):
+        return await _quick_search_deepseek(ctx, query, t0)
     try:
         resp = await _get_search_client().aio.models.generate_content(
             model=os.environ.get("QUICK_SEARCH_MODEL", "gemini-3.5-flash-lite"),
