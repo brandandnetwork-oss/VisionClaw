@@ -39,17 +39,42 @@ class StreamingService : Service() {
     fun start(context: Context) {
       val intent =
           Intent(context, StreamingService::class.java).apply { `package` = context.packageName }
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        context.startForegroundService(intent)
-      } else {
-        context.startService(intent)
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          context.startForegroundService(intent)
+        } else {
+          context.startService(intent)
+        }
+        startRequested = true
+      } catch (e: Exception) {
+        Log.w(TAG, "could not start foreground service: ${e.message}")
       }
     }
 
+    // Android 12+ kills the app if a service started with startForegroundService()
+    // is stopped before it has called startForeground(). So stop() never calls
+    // stopService() directly: it asks the service to stop itself, and the service
+    // does so only after startForeground() has run.
+    private const val ACTION_STOP = "com.visionclaw.action.STOP_STREAMING"
+    @Volatile private var startRequested = false
+
     fun stop(context: Context) {
+      if (!startRequested) return
+      startRequested = false
       val intent =
-          Intent(context, StreamingService::class.java).apply { `package` = context.packageName }
-      context.stopService(intent)
+          Intent(context, StreamingService::class.java).apply {
+            `package` = context.packageName
+            action = ACTION_STOP
+          }
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          context.startForegroundService(intent)
+        } else {
+          context.startService(intent)
+        }
+      } catch (e: Exception) {
+        Log.w(TAG, "stop request failed: ${e.message}")
+      }
     }
   }
 
@@ -68,19 +93,38 @@ class StreamingService : Service() {
 
     val notification = createNotification()
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      startForeground(
-          NOTIFICATION_ID,
-          notification,
-          ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-      )
-    } else {
-      startForeground(NOTIFICATION_ID, notification)
+    // Always satisfy the startForeground() contract first, even for a stop
+    // request, or Android 12+ crashes the app.
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+        )
+      } else {
+        startForeground(NOTIFICATION_ID, notification)
+      }
+    } catch (e: Exception) {
+      // e.g. SecurityException when the connectedDevice type is not allowed yet
+      // (Bluetooth permission not granted). Streaming still works in foreground.
+      Log.w(TAG, "startForeground failed: ${e.message}")
+      stopSelf()
+      return START_NOT_STICKY
+    }
+
+    if (intent?.action == ACTION_STOP) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+      }
+      // stopSelf(startId): if a new start arrived after this stop, keep running.
+      stopSelf(startId)
+      return START_NOT_STICKY
     }
 
     acquireWakeLock()
 
-    return START_STICKY
+    return START_NOT_STICKY
   }
 
   override fun onDestroy() {

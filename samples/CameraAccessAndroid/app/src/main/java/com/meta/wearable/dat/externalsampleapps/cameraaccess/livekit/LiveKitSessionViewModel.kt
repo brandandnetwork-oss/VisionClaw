@@ -16,12 +16,14 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.viewModelScope
-import com.meta.wearable.dat.camera.StreamSession
-import com.meta.wearable.dat.camera.startStreamSession
+import com.meta.wearable.dat.camera.Camera
+import com.meta.wearable.dat.camera.addCamera
 import com.meta.wearable.dat.camera.types.StreamConfiguration
-import com.meta.wearable.dat.camera.types.StreamSessionState
+import com.meta.wearable.dat.camera.types.StreamState
 import com.meta.wearable.dat.camera.types.VideoQuality
 import com.meta.wearable.dat.core.Wearables
+import com.meta.wearable.dat.core.session.DeviceSession
+import com.meta.wearable.dat.core.session.DeviceSessionState
 import com.meta.wearable.dat.core.selectors.AutoDeviceSelector
 import com.meta.wearable.dat.core.selectors.DeviceSelector
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.settings.CaptureSource
@@ -30,7 +32,9 @@ import com.meta.wearable.dat.externalsampleapps.cameraaccess.settings.Intelligen
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.settings.SettingsManager
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.StreamingService
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.WearablesInit
+import io.livekit.android.AudioOptions
 import io.livekit.android.LiveKit
+import io.livekit.android.LiveKitOverrides
 import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
@@ -193,7 +197,14 @@ class LiveKitSessionViewModel(
     // CameraX-backed capture so zoom can go through CameraControl.
     private val cameraProvider = CameraXHelper.createCameraProvider(ProcessLifecycleOwner.get())
 
-    val room: Room = LiveKit.create(application).apply {
+    // Own audio routing: LiveKit's AudioSwitch ignores LE Audio headsets, so the
+    // glasses' voice ended up on the phone speaker.
+    val room: Room = LiveKit.create(
+        application,
+        overrides = LiveKitOverrides(
+            audioOptions = AudioOptions(audioHandler = GlassesAudioHandler(application)),
+        ),
+    ).apply {
         // A video-call SDK defaults to the selfie camera; this app is a pair
         // of eyes on the world, so it opens on the back camera.
         videoTrackCaptureDefaults = LocalVideoTrackOptions(position = CameraPosition.BACK)
@@ -204,8 +215,10 @@ class LiveKitSessionViewModel(
 
     // MARK: Glasses feed (DAT stream -> LiveKit bridge)
 
-    private val glassesSelector: DeviceSelector = AutoDeviceSelector()
-    private var glassesSession: StreamSession? = null
+    // Lazy: AutoDeviceSelector requires Wearables.initialize (phone mode never runs it).
+    private val glassesSelector: DeviceSelector by lazy { AutoDeviceSelector() }
+    private var glassesSession: DeviceSession? = null
+    private var glassesCamera: Camera? = null
     private val glassesFeedJobs = mutableListOf<Job>()
 
     // Wi-Fi Direct link negotiation between phone and glasses is flaky in
@@ -727,54 +740,95 @@ class LiveKitSessionViewModel(
     private fun ensureGlassesFeed() {
         if (glassesSession != null) return
         WearablesInit.ensure(getApplication())
-        StreamingService.start(getApplication())
-        val session = Wearables.startStreamSession(
-            getApplication(),
-            glassesSelector,
-            // Match iOS. Only 2, 7, 15, 24 and 30 are legal frame rates; anything
-            // else is snapped to a rung, so the 3 previously requested here was
-            // really being served as 2. 30 is the top rung: ask for everything
-            // and let the SDK ladder settle it. Note this cuts against the
-            // documented ladder, which lowers resolution BEFORE frame rate, so
-            // the risk is losing the 504x896 tier. Drop back down if the source
-            // reports 360x640 or background CPU becomes a problem.
-            StreamConfiguration(videoQuality = VideoQuality.HIGH, 15),
-        )
-        glassesSession = session
-        // Conversion is a plain memcpy but runs per frame; keep it off main.
-        glassesFeedJobs += viewModelScope.launch(Dispatchers.Default) {
-            var frames = 0L
-            session.videoStream.collect { frame ->
-                // Source == what the preview renders and what LiveKit is fed.
-                // Below the requested HIGH means the Bluetooth link auto-laddered
-                // the glasses resolution down. ~every 2s at 5 fps.
-                if (frames == 0L || frames % 10 == 0L) {
-                    Log.i(TAG, "[VideoStats] glasses source ${frame.width}x${frame.height} (requested HIGH), frame #$frames")
+        // DAT SDK 1.x: a DeviceSession owns the glasses connection; the camera
+        // is a capability attached once the session reports STARTED.
+        Wearables.createSession(glassesSelector)
+            .onSuccess { session ->
+                glassesSession = session
+                // Start the foreground service only once a session exists: a
+                // startForegroundService() followed by an immediate stopService()
+                // (session creation failing) crashes with
+                // ForegroundServiceDidNotStartInTimeException on Android 12+.
+                StreamingService.start(getApplication())
+                // Subscribe before start() so no initial transition is missed.
+                glassesFeedJobs += viewModelScope.launch {
+                    session.state.collect { state ->
+                        Log.i(TAG, "glasses device session state: $state")
+                        if (state == DeviceSessionState.STARTED && glassesCamera == null) {
+                            attachGlassesCamera(session)
+                        }
+                        if (state != DeviceSessionState.STARTED) {
+                            _uiState.update { it.copy(glassesStreaming = false) }
+                            scheduleGlassesRetry()
+                        }
+                    }
                 }
-                frames++
-                glassesCapturer?.pushI420(frame.buffer, frame.width, frame.height)
+                glassesFeedJobs += viewModelScope.launch {
+                    session.errors.collect { error ->
+                        Log.w(TAG, "glasses session error: ${error.description}")
+                    }
+                }
+                session.start()
             }
-        }
-        glassesFeedJobs += viewModelScope.launch {
-            session.state.collect { sessionState ->
-                Log.i(TAG, "glasses session state: $sessionState")
-                val streaming = sessionState == StreamSessionState.STREAMING
-                _uiState.update {
-                    it.copy(
-                        glassesStreaming = streaming,
-                        // Video is live: drop the connecting spinner.
-                        videoEstablishing = if (streaming) false else it.videoEstablishing,
-                    )
+            .onFailure { error, _ ->
+                Log.w(TAG, "glasses session not created: ${error.description}")
+                _uiState.update { it.copy(glassesStreaming = false) }
+            }
+    }
+
+    private fun attachGlassesCamera(session: DeviceSession) {
+        session
+            .addCamera(
+                // Only 2, 7, 15, 24 and 30 are legal frame rates. HIGH is
+                // 720x1280; the Bluetooth link may ladder it down.
+                StreamConfiguration(videoQuality = VideoQuality.HIGH, frameRate = 15),
+            )
+            .onSuccess { camera ->
+                glassesCamera = camera
+                val stream = camera.stream
+                // Conversion is a plain memcpy but runs per frame; keep it off main.
+                glassesFeedJobs += viewModelScope.launch(Dispatchers.Default) {
+                    var frames = 0L
+                    stream.videoStream.collect { frame ->
+                        if (frames == 0L || frames % 10 == 0L) {
+                            Log.i(TAG, "[VideoStats] glasses source ${frame.width}x${frame.height} (requested HIGH), frame #$frames")
+                        }
+                        frames++
+                        glassesCapturer?.pushI420(frame.buffer, frame.width, frame.height)
+                    }
                 }
-                if (streaming) {
-                    glassesRetryCount = 0
-                    glassesRetryJob?.cancel()
-                    glassesRetryJob = null
-                } else {
-                    scheduleGlassesRetry()
+                glassesFeedJobs += viewModelScope.launch {
+                    stream.state.collect { streamState ->
+                        Log.i(TAG, "glasses stream state: $streamState")
+                        val streaming = streamState == StreamState.STREAMING
+                        _uiState.update {
+                            it.copy(
+                                glassesStreaming = streaming,
+                                // Video is live: drop the connecting spinner.
+                                videoEstablishing = if (streaming) false else it.videoEstablishing,
+                            )
+                        }
+                        if (streaming) {
+                            glassesRetryCount = 0
+                            glassesRetryJob?.cancel()
+                            glassesRetryJob = null
+                        } else {
+                            scheduleGlassesRetry()
+                        }
+                    }
+                }
+                glassesFeedJobs += viewModelScope.launch {
+                    stream.errorStream.collect { error ->
+                        Log.w(TAG, "glasses stream error: ${error.description}")
+                    }
+                }
+                stream.start().onFailure { error, _ ->
+                    Log.w(TAG, "glasses stream start failed: ${error.description}")
                 }
             }
-        }
+            .onFailure { error, _ ->
+                Log.w(TAG, "glasses camera not added: ${error.description}")
+            }
     }
 
     private fun scheduleGlassesRetry() {
@@ -803,10 +857,16 @@ class LiveKitSessionViewModel(
         glassesFeedJobs.forEach { it.cancel() }
         glassesFeedJobs.clear()
         try {
-            glassesSession?.close()
+            glassesCamera?.close()
         } catch (e: Exception) {
-            Log.w(TAG, "glasses session close failed: ${e.message}")
+            Log.w(TAG, "glasses camera close failed: ${e.message}")
         }
+        try {
+            glassesSession?.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "glasses session stop failed: ${e.message}")
+        }
+        glassesCamera = null
         glassesSession = null
         StreamingService.stop(getApplication())
         _uiState.update { it.copy(glassesStreaming = false) }

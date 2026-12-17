@@ -14,7 +14,7 @@ plugins {
 
 android {
   namespace = "com.meta.wearable.dat.externalsampleapps.cameraaccess"
-  compileSdk = 35
+  compileSdk = 36
 
   buildFeatures { buildConfig = true }
 
@@ -30,6 +30,9 @@ android {
     // Real phones are arm64; the x86/x86_64/arm32 native libs tripled the APK
     // for the benefit of emulators nobody sideloads onto.
     ndk { abiFilters += listOf("arm64-v8a") }
+    // Developer Mode: attestation is off, so both DAT credentials are "0".
+    manifestPlaceholders["mwdat_application_id"] = "0"
+    manifestPlaceholders["mwdat_client_token"] = "0"
   }
 
   buildTypes {
@@ -41,12 +44,10 @@ android {
     }
   }
   compileOptions {
-    sourceCompatibility = JavaVersion.VERSION_1_8
-    targetCompatibility = JavaVersion.VERSION_1_8
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
   }
-  kotlinOptions { jvmTarget = "1.8" }
   buildFeatures { compose = true }
-  composeOptions { kotlinCompilerExtensionVersion = "1.5.1" }
   packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" } }
   signingConfigs {
     getByName("debug") {
@@ -57,6 +58,8 @@ android {
     }
   }
 }
+
+kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 
 dependencies {
   implementation(libs.androidx.activity.compose)
