@@ -731,12 +731,16 @@ class LiveKitSessionViewModel(
     private fun ensureGlassesFeed() {
         if (glassesSession != null) return
         WearablesInit.ensure(getApplication())
-        StreamingService.start(getApplication())
         // DAT SDK 1.x: a DeviceSession owns the glasses connection; the camera
         // is a capability attached once the session reports STARTED.
         Wearables.createSession(glassesSelector)
             .onSuccess { session ->
                 glassesSession = session
+                // Start the foreground service only once a session exists: a
+                // startForegroundService() followed by an immediate stopService()
+                // (session creation failing) crashes with
+                // ForegroundServiceDidNotStartInTimeException on Android 12+.
+                StreamingService.start(getApplication())
                 // Subscribe before start() so no initial transition is missed.
                 glassesFeedJobs += viewModelScope.launch {
                     session.state.collect { state ->
@@ -759,7 +763,6 @@ class LiveKitSessionViewModel(
             }
             .onFailure { error, _ ->
                 Log.w(TAG, "glasses session not created: ${error.description}")
-                StreamingService.stop(getApplication())
                 _uiState.update { it.copy(glassesStreaming = false) }
             }
     }
