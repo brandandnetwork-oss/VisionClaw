@@ -1,0 +1,46 @@
+# VisionClaw en el VPS (Hostinger Docker Manager + Traefik).
+# Las claves van en el "environment" del proyecto, nunca en este archivo.
+services:
+  gateway:
+    image: ghcr.io/brandandnetwork-oss/visionclaw-gateway:latest
+    restart: unless-stopped
+    # provision es idempotente: crea el agente y el usuario solo la primera vez.
+    command: ["sh", "-c", "npm run provision -- antelo && npm start"]
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - PORT=8788
+      - GATEWAY_TOKENS=${ACCESS_CODE}:antelo
+      - GATEWAY_SERVICE_TOKEN=${GATEWAY_SERVICE_TOKEN}
+      - LIVEKIT_URL=${LIVEKIT_URL}
+      - LIVEKIT_API_KEY=${LIVEKIT_API_KEY}
+      - LIVEKIT_API_SECRET=${LIVEKIT_API_SECRET}
+      - STORE_PATH=/data/gateway-store.json
+      - PUBLIC_BASE_URL=https://${COMPOSE_PROJECT_NAME}.${TRAEFIK_HOST}
+      # Expuesto a internet: nadie más puede darse de alta.
+      - REGISTRATION_OPEN=false
+    volumes:
+      - gateway_data:/data
+    ports:
+      - "8788"
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}.rule=Host(`${COMPOSE_PROJECT_NAME}.${TRAEFIK_HOST}`)
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}.entrypoints=websecure
+      - traefik.http.routers.${COMPOSE_PROJECT_NAME}.tls.certresolver=letsencrypt
+      - traefik.http.services.${COMPOSE_PROJECT_NAME}.loadbalancer.server.port=8788
+
+  agent:
+    image: ghcr.io/brandandnetwork-oss/visionclaw-agent:latest
+    restart: unless-stopped
+    depends_on: [gateway]
+    environment:
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - LIVEKIT_URL=${LIVEKIT_URL}
+      - LIVEKIT_API_KEY=${LIVEKIT_API_KEY}
+      - LIVEKIT_API_SECRET=${LIVEKIT_API_SECRET}
+      - GATEWAY_URL=http://gateway:8788
+      - GATEWAY_SERVICE_TOKEN=${GATEWAY_SERVICE_TOKEN}
+
+volumes:
+  gateway_data:
