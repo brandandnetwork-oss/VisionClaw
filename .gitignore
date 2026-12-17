@@ -10,3 +10,12 @@ samples/CameraAccessAndroid/local.properties
 
 # Machine-local symlinks to the DAT SDK skills (absolute paths, not portable)
 .claude/skills/
+
+# Arranque local (claves y estado de este Mac)
+local/visionclaw.env
+local/.service-token
+local/.provisioned
+local/gateway.log
+agent/.venv/
+gateway/.env
+gateway/data/
