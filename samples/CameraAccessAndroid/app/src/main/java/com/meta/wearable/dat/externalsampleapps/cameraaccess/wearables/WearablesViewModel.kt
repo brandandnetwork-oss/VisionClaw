@@ -45,7 +45,9 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
   val uiState: StateFlow<WearablesUiState> = _uiState.asStateFlow()
 
   // AutoDeviceSelector automatically selects the first available wearable device
-  val deviceSelector: DeviceSelector = AutoDeviceSelector()
+  // SDK 1.x: AutoDeviceSelector needs Wearables.initialize first, so build it
+  // lazily (startMonitoring runs WearablesInit.ensure before touching it).
+  val deviceSelector: DeviceSelector by lazy { AutoDeviceSelector() }
   private var deviceSelectorJob: Job? = null
 
   private var monitoringStarted = false
@@ -132,6 +134,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
       onRequestWearablesPermission: suspend (Permission) -> PermissionStatus,
       quietIfUnavailable: Boolean = false,
   ) {
+    WearablesInit.ensure(getApplication())
     viewModelScope.launch {
       _uiState.update { it.copy(glassesIssue = null) }
       val permission = Permission.CAMERA // Camera permission is required for streaming
