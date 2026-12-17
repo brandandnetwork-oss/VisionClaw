@@ -32,7 +32,9 @@ import com.meta.wearable.dat.externalsampleapps.cameraaccess.settings.Intelligen
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.settings.SettingsManager
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.stream.StreamingService
 import com.meta.wearable.dat.externalsampleapps.cameraaccess.wearables.WearablesInit
+import io.livekit.android.AudioOptions
 import io.livekit.android.LiveKit
+import io.livekit.android.LiveKitOverrides
 import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
@@ -195,7 +197,14 @@ class LiveKitSessionViewModel(
     // CameraX-backed capture so zoom can go through CameraControl.
     private val cameraProvider = CameraXHelper.createCameraProvider(ProcessLifecycleOwner.get())
 
-    val room: Room = LiveKit.create(application).apply {
+    // Own audio routing: LiveKit's AudioSwitch ignores LE Audio headsets, so the
+    // glasses' voice ended up on the phone speaker.
+    val room: Room = LiveKit.create(
+        application,
+        overrides = LiveKitOverrides(
+            audioOptions = AudioOptions(audioHandler = GlassesAudioHandler(application)),
+        ),
+    ).apply {
         // A video-call SDK defaults to the selfie camera; this app is a pair
         // of eyes on the world, so it opens on the back camera.
         videoTrackCaptureDefaults = LocalVideoTrackOptions(position = CameraPosition.BACK)
