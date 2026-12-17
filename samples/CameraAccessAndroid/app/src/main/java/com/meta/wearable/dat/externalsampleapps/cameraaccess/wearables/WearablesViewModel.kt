@@ -26,10 +26,8 @@ import com.meta.wearable.dat.core.selectors.AutoDeviceSelector
 import com.meta.wearable.dat.core.selectors.DeviceSelector
 import com.meta.wearable.dat.core.types.DeviceIdentifier
 import com.meta.wearable.dat.core.types.Permission
-import com.meta.wearable.dat.core.types.PermissionError
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.meta.wearable.dat.core.types.RegistrationState
-import com.meta.wearable.dat.mockdevice.MockDeviceKit
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -63,7 +61,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
     // Monitor device selector for active device
     deviceSelectorJob =
         viewModelScope.launch {
-          deviceSelector.activeDevice(Wearables.devices).collect { device ->
+          deviceSelector.activeDeviceFlow().collect { device ->
             _uiState.update { it.copy(hasActiveDevice = device != null) }
           }
         }
@@ -73,7 +71,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
       Wearables.registrationState.collect { value ->
         val previousState = _uiState.value.registrationState
         val showGettingStartedSheet =
-            value is RegistrationState.Registered && previousState is RegistrationState.Registering
+            value == RegistrationState.REGISTERED && previousState == RegistrationState.REGISTERING
         _uiState.update {
           it.copy(registrationState = value, isGettingStartedSheetVisible = showGettingStartedSheet)
         }
@@ -82,10 +80,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
     // This automatically updates when devices are discovered, connected, or disconnected
     viewModelScope.launch {
       Wearables.devices.collect { value ->
-        val hasMockDevices = MockDeviceKit.getInstance(getApplication()).pairedDevices.isNotEmpty()
-        _uiState.update {
-          it.copy(devices = value.toList().toImmutableList(), hasMockDevices = hasMockDevices)
-        }
+        _uiState.update { it.copy(devices = value.toList().toImmutableList()) }
         // Monitor device metadata for compatibility issues
         monitorDeviceCompatibility(value)
       }
@@ -110,7 +105,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
                   metadata.compatibility ==
                       com.meta.wearable.dat.core.types.DeviceCompatibility.DEVICE_UPDATE_REQUIRED
               ) {
-                val deviceName = metadata.name.ifEmpty { deviceId.toString() }
+                val deviceName = metadata.name.ifEmpty { "$deviceId" }
                 // Glasses state renders inline on the call screen, not as an
                 // alarm-styled snackbar.
                 _uiState.update {
@@ -152,18 +147,17 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
           setRecentError("Permission check error: ${error.description}")
           return@launch
         }
-        when (error) {
-          PermissionError.NO_DEVICE,
-          PermissionError.NO_DEVICE_WITH_CONNECTION -> {
+        // Matched by name so new SDK error cases fall through to "reconnecting"
+        // instead of breaking the build.
+        val code = "$error"
+        when {
+          code.startsWith("NO_DEVICE") -> {
             Log.i(TAG, "glasses unavailable, waiting for a device: ${error.description}")
           }
-          PermissionError.META_AI_NOT_INSTALLED -> {
+          code.contains("META_AI_NOT_INSTALLED") -> {
             _uiState.update { it.copy(glassesIssue = GlassesIssue.MetaAiMissing) }
           }
-          PermissionError.CONNECTION_ERROR,
-          PermissionError.REQUEST_IN_PROGRESS,
-          PermissionError.REQUEST_TIMEOUT,
-          PermissionError.INTERNAL_ERROR -> {
+          else -> {
             Log.i(TAG, "glasses connection issue: ${error.description}")
             _uiState.update { it.copy(glassesIssue = GlassesIssue.Reconnecting) }
           }
